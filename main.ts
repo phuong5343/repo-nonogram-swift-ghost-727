@@ -154,6 +154,12 @@ function validateLine(line: Int8Array, clues: number[]): boolean {
   return bi === clues.length;
 }
 
+// Scratch for propagate (never re-entered, so sharing is safe): the line
+// buffer, the in-queue flags (max 70 rows + 70 columns) and the queue.
+const propLineBuf = new Int8Array(70);
+const propInQBuf = new Uint8Array(140);
+const propQueue: number[] = [];
+
 // Propagate line solving over the grid until fixpoint.
 // seed: line indices to start from (null = all lines). Lines are 0..H-1 rows,
 // H..H+W-1 columns. Returns 0 contradiction, 1 solved, 2 stuck, 3 budget out.
@@ -163,14 +169,16 @@ function propagate(
   seed: number[] | null, limit: number,
 ): number {
   const total = H + W;
-  const inQ = new Uint8Array(total);
-  const q: number[] = [];
+  const inQ = propInQBuf;
+  inQ.fill(0, 0, total);
+  const q = propQueue;
+  q.length = 0;
   if (seed) {
     for (const l of seed) if (!inQ[l]) { inQ[l] = 1; q.push(l); }
   } else {
     for (let l = 0; l < total; l++) { inQ[l] = 1; q.push(l); }
   }
-  const line = new Int8Array(Math.max(W, H));
+  const line = propLineBuf;
   let head = 0;
   while (head < q.length) {
     if (steps > limit) return 3;
