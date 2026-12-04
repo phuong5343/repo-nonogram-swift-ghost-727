@@ -12,21 +12,36 @@ const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Cell states: 0 unknown, 1 filled, 2 empty.
 let steps = 0;
 
+// Scratch buffers reused by solveLine (max line 70, max ~35 blocks).
+// solveLine is never re-entered, so sharing is safe; callers must consume
+// the returned buffer before the next solveLine call.
+const SCRATCH_N = 71;
+const SCRATCH_K = 36;
+const prefBuf = new Uint8Array(SCRATCH_N * SCRATCH_K);
+const suffBuf = new Uint8Array(SCRATCH_N * SCRATCH_K);
+const emptyPrefBuf = new Int32Array(SCRATCH_N);
+const canFillBuf = new Uint8Array(SCRATCH_N);
+const diffBuf = new Int32Array(SCRATCH_N + 1);
+const outBuf = new Int8Array(SCRATCH_N);
+
 // Solve one line exactly. line[i]: 0 unknown, 1 filled, 2 empty.
 // Returns null when no placement satisfies the clues and the known cells,
-// otherwise an Int8Array of forced values (0 = still undetermined).
+// otherwise an Int8Array view of forced values (0 = still undetermined).
 function solveLine(line: Int8Array, clues: number[]): Int8Array | null {
   const n = line.length;
   const k = clues.length;
   const W = k + 1;
   steps += (n + 1) * W * 2 + n * W;
+  const pref = prefBuf;
+  const suff = suffBuf;
+  const emptyPref = emptyPrefBuf;
   // emptyPref[t] = number of forced-empty cells among line[0..t).
-  const emptyPref = new Int32Array(n + 1);
+  emptyPref[0] = 0;
   for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (line[i] === 2 ? 1 : 0);
   const filledOk = (s: number, e: number): boolean => emptyPref[e] - emptyPref[s] === 0;
 
   // pref[i*W+j]: first j blocks fit inside cells [0, i).
-  const pref = new Uint8Array((n + 1) * W);
+  pref.fill(0, 0, (n + 1) * W);
   pref[0] = 1;
   for (let i = 1; i <= n; i++) {
     pref[i * W] = line[i - 1] !== 1 && pref[(i - 1) * W] ? 1 : 0;
@@ -50,7 +65,7 @@ function solveLine(line: Int8Array, clues: number[]): Int8Array | null {
     }
   }
   // suff[i*W+j]: blocks j..k-1 fit inside cells [i, n).
-  const suff = new Uint8Array((n + 1) * W);
+  suff.fill(0, 0, (n + 1) * W);
   suff[n * W + k] = 1;
   for (let i = n - 1; i >= 0; i--) {
     suff[i * W + k] = line[i] !== 1 && suff[(i + 1) * W + k] ? 1 : 0;
@@ -75,8 +90,12 @@ function solveLine(line: Int8Array, clues: number[]): Int8Array | null {
   }
   if (!pref[n * W + k]) return null;
 
-  const out = new Int8Array(n);
-  const canFill = new Uint8Array(n);
+  // canFill[p]: some placement covers p. Per block, mark valid starts with a
+  // difference array so marking costs O(n) per block, not O(n*c).
+  const canFill = canFillBuf;
+  canFill.fill(0, 0, n);
+  const diff = diffBuf;
+  diff.fill(0, 0, n + 1);
   for (let j = 0; j < k; j++) {
     const c = clues[j];
     for (let s = 0; s + c <= n; s++) {
@@ -89,21 +108,30 @@ function solveLine(line: Int8Array, clues: number[]): Int8Array | null {
       if (j === k - 1) right = suff[(s + c) * W + k];
       else if (s + c < n && line[s + c] !== 1 && suff[(s + c + 1) * W + j + 1]) right = 1;
       if (!right) continue;
-      for (let t = s; t < s + c; t++) canFill[t] = 1;
+      diff[s]++;
+      diff[s + c]--;
     }
   }
+  let run = 0;
+  for (let p = 0; p < n; p++) {
+    run += diff[p];
+    if (run > 0) canFill[p] = 1;
+  }
+  const out = outBuf;
   for (let p = 0; p < n; p++) {
     let canEmpty = 0;
-    for (let j = 0; j <= k; j++) {
-      if (pref[p * W + j] && suff[(p + 1) * W + j]) { canEmpty = 1; break; }
+    if (line[p] !== 1) {
+      for (let j = 0; j <= k; j++) {
+        if (pref[p * W + j] && suff[(p + 1) * W + j]) { canEmpty = 1; break; }
+      }
     }
-    const cf = canFill[p];
+    const cf = line[p] === 2 ? 0 : canFill[p];
     if (!canEmpty && !cf) return null;
     if (!canEmpty) out[p] = 1;
     else if (!cf) out[p] = 2;
     else out[p] = 0;
   }
-  return out;
+  return out.subarray(0, n);
 }
 
 // Cheap consistency check for a fully known line: extract block runs.
@@ -161,23 +189,17 @@ function propagate(
     }
     const forced = solveLine(line.subarray(0, n), clues);
     if (forced === null) return 0;
-    let changed = false;
+    // Only the crossing lines of cells this solve actually changed need
+    // re-solving; re-queueing every crossing line floods the queue.
     for (let i = 0; i < n; i++) {
       if (forced[i] !== 0 && line[i] === 0) {
-        if (isRow) g[l * W + i] = forced[i];
-        else g[i * W + off] = forced[i];
-        changed = true;
-      }
-    }
-    if (changed) {
-      if (isRow) {
-        for (let c = 0; c < W; c++) {
-          const li = H + c;
+        if (isRow) {
+          g[l * W + i] = forced[i];
+          const li = H + i;
           if (!inQ[li]) { inQ[li] = 1; q.push(li); }
-        }
-      } else {
-        for (let r = 0; r < H; r++) {
-          if (!inQ[r]) { inQ[r] = 1; q.push(r); }
+        } else {
+          g[i * W + off] = forced[i];
+          if (!inQ[i]) { inQ[i] = 1; q.push(i); }
         }
       }
     }
@@ -186,8 +208,13 @@ function propagate(
   return 1;
 }
 
+// Work cap for a single probe: a probe that needs more than this is treated
+// as inconclusive so one expensive probe cannot eat a whole pass.
+const PROBE_CAP = 200000;
+
 // Try one assumption on a copy; returns 0 contradiction, 1 solved,
-// 2 stuck, 3 budget out. On solved/stuck the resulting grid is returned.
+// 2 stuck, 3 global-budget out. On solved/stuck the resulting grid is
+// returned. A probe that only hits its own per-probe cap counts as stuck.
 function probe(
   g: Int8Array, W: number, H: number,
   rowClues: number[][], colClues: number[][],
@@ -195,7 +222,9 @@ function probe(
 ): { st: number; grid: Int8Array | null } {
   const g2 = Int8Array.from(g);
   g2[r * W + c] = val;
-  const st = propagate(g2, W, H, rowClues, colClues, [r, H + c], limit);
+  const probeLimit = Math.min(limit, steps + PROBE_CAP);
+  const st = propagate(g2, W, H, rowClues, colClues, [r, H + c], probeLimit);
+  if (st === 3 && steps <= limit) return { st: 2, grid: null };
   return { st, grid: st === 0 || st === 3 ? null : g2 };
 }
 
@@ -237,7 +266,7 @@ function probePass(
   return 2;
 }
 
-const MAX_DEPTH = 60;
+const MAX_DEPTH = 5000;
 
 // Depth-first search over single cells (most constrained first), with
 // propagation at each node. Assumes g is already propagated.
@@ -279,13 +308,15 @@ function countUnknown(g: Int8Array): number {
 }
 
 // Per-puzzle step budgets, scaled by area so the whole set stays well
-// inside the 60 s wall on a slower machine. Tuned on the practice set.
+// inside the 60 s wall on a slower machine. The 40-50 tier needs ~90M
+// steps on practice (i005); the 60-70 tier is far looser and gets a
+// bounded share so it cannot starve the set.
 function puzzleBudget(W: number, H: number): number {
   const area = W * H;
   if (area <= 700) return 600_000;
-  if (area <= 1300) return 1_200_000;
-  if (area <= 2200) return 2_500_000;
-  return 5_000_000;
+  if (area <= 1300) return 3_000_000;
+  if (area <= 2200) return 120_000_000;
+  return 80_000_000;
 }
 
 function solvePuzzle(W: number, H: number, rowClues: number[][], colClues: number[][]): Int8Array {
@@ -312,8 +343,8 @@ function solvePuzzle(W: number, H: number, rowClues: number[][], colClues: numbe
 
   let st = propagate(g, W, H, rowClues, colClues, null, limit);
   if (st === 1) return g;
-  const passBudget = Math.floor(limit / 4);
-  for (let pass = 0; pass < 4; pass++) {
+  const passBudget = Math.floor(limit / 2);
+  for (let pass = 0; pass < 8; pass++) {
     if (steps > limit) break;
     const before = countUnknown(g);
     st = probePass(g, W, H, rowClues, colClues, score, limit, passBudget);
@@ -321,7 +352,12 @@ function solvePuzzle(W: number, H: number, rowClues: number[][], colClues: numbe
     if (st === 0 || st === 3) break;
     st = propagate(g, W, H, rowClues, colClues, null, limit);
     if (st === 1) return g;
-    if (countUnknown(g) === before) break;
+    const after = countUnknown(g);
+    if (after === before) break;
+    // Unproductive probing (a near-empty pass on a loose puzzle) means
+    // probing will not crack this puzzle: stop probing and spend the
+    // remaining budget on DFS instead.
+    if (before - after < Math.max(8, Math.floor(before / 500))) break;
   }
   if (steps <= limit) {
     const st2 = dfs(g, W, H, rowClues, colClues, score, limit, 0);
