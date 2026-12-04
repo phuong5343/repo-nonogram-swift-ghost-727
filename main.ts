@@ -324,7 +324,7 @@ function puzzleBudget(W: number, H: number): number {
   if (area <= 700) return 600_000;
   if (area <= 1300) return 3_000_000;
   if (area <= 2200) return 120_000_000;
-  return 80_000_000;
+  return 50_000_000;
 }
 
 function solvePuzzle(W: number, H: number, rowClues: number[][], colClues: number[][]): Int8Array {
